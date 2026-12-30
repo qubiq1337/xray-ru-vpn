@@ -1,0 +1,15 @@
+# Managed by Ansible (xray-ru-vpn/base). Do not edit by hand.
+[DEFAULT]
+bantime            = {{ fail2ban_bantime }}
+bantime.increment  = true
+bantime.maxtime    = {{ fail2ban_bantime_maxtime }}
+findtime           = {{ fail2ban_findtime }}
+maxretry           = {{ fail2ban_maxretry }}
+backend            = systemd
+banaction          = nftables-multiport
+banaction_allports = nftables-allports
+ignoreip           = {{ (['127.0.0.1/8', '::1'] + fail2ban_ignoreip) | unique | join(' ') }}
+
+[sshd]
+enabled = true
+port    = {{ ssh_port }}

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Managed by Ansible (xray-ru-vpn/xray_relay). Do not edit by hand.
+set -euo pipefail
+
+BASE_URL="{{ xray_geo_release_base_url }}"
+DEST_DIR="/usr/local/share/xray"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+curl -fsSL -m 120 -o "$TMP_DIR/geoip.dat" "$BASE_URL/geoip.dat"
+curl -fsSL -m 120 -o "$TMP_DIR/geosite.dat" "$BASE_URL/geosite.dat"
+test -s "$TMP_DIR/geoip.dat" && test -s "$TMP_DIR/geosite.dat"
+
+install -m 0644 "$TMP_DIR/geoip.dat" "$DEST_DIR/geoip.dat"
+install -m 0644 "$TMP_DIR/geosite.dat" "$DEST_DIR/geosite.dat"
+
+/usr/local/bin/xray -test -config /usr/local/etc/xray/config.json >/dev/null
+systemctl restart xray

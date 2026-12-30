@@ -1,0 +1,9 @@
+# Generated local SSH keys, client outputs, and temporary files (NEVER commit)
+keys/
+output/
+.work/
+*.retry
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

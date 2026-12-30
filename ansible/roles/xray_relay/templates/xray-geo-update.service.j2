@@ -1,0 +1,9 @@
+# Managed by Ansible (xray-ru-vpn/xray_relay). Do not edit by hand.
+[Unit]
+Description=Update Xray runetfreedom geoip/geosite data
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/update-xray-geo.sh

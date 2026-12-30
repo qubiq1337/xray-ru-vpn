@@ -1,0 +1,146 @@
+# Mihomo / Clash Verge Rev / Clash Mi / FlClash profile.
+# Topology: device -> RU relay (geo-split) -> EU egress -> internet
+# RU destinations go DIRECT from your device; foreign & RU-blocked traffic goes
+# via your RU relay -> EU egress chain (relay also runs server-side geo-split
+# as a safety net). Use TUN mode, not System Proxy.
+
+# No local listeners (prevents banking apps from detecting localhost proxies).
+mixed-port: 0
+external-controller: ''
+mode: rule
+ipv6: false
+log-level: info
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: strict
+
+profile:
+  store-selected: true
+
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  route-exclude-address:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+
+sniffer:
+  enable: true
+  override-destination: false
+  parse-pure-ip: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+    HTTP:
+      ports: [80, 8080-8880]
+    QUIC:
+      ports: [443]
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '*.lan'
+    - '*.local'
+    - '*.arpa'
+    - 'time.*.com'
+    - 'ntp.*.com'
+  # Bootstrap IPs only (avoid 1.1.1.1 / 8.8.8.8 UDP/53 which RU ISPs may block/spoof).
+  default-nameserver:
+    - 77.88.8.8
+    - 77.88.8.1
+  # Foreign / default DNS: encrypted DoH INSIDE the VLESS+Reality tunnel (#PROXY).
+  nameserver:
+    - https://1.1.1.1/dns-query#PROXY
+    - https://8.8.8.8/dns-query#PROXY
+  # Direct-route DNS (RU sites): encrypted Yandex DoH by literal IP.
+  direct-nameserver:
+    - https://77.88.8.8/dns-query
+    - https://77.88.8.1/dns-query
+  nameserver-policy:
+    'rule-set:ru-blocked':
+      - https://1.1.1.1/dns-query#PROXY
+      - https://8.8.8.8/dns-query#PROXY
+    '+.ru':
+      - https://77.88.8.8/dns-query
+      - https://77.88.8.1/dns-query
+    '+.su':
+      - https://77.88.8.8/dns-query
+      - https://77.88.8.1/dns-query
+    '+.xn--p1ai':
+      - https://77.88.8.8/dns-query
+      - https://77.88.8.1/dns-query
+    'geosite:category-ru':
+      - https://77.88.8.8/dns-query
+      - https://77.88.8.1/dns-query
+    'geosite:category-gov-ru':
+      - https://77.88.8.8/dns-query
+      - https://77.88.8.1/dns-query
+
+proxies:
+  - name: ru-relay
+    type: vless
+    server: __RELAY_IP__
+    port: 443
+    uuid: __UUID__
+    network: tcp
+    udp: true
+    packet-encoding: xudp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: __SNI__
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: __PUBLIC_KEY__
+      short-id: __SHORT_ID__
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - ru-relay
+      - DIRECT
+
+rule-providers:
+  ru-blocked:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://github.com/itdoginfo/allow-domains/releases/latest/download/russia_inside_domain.mrs
+    path: ./ruleset/ru-blocked.mrs
+    interval: 86400
+
+rules:
+  # Steam and games stay off the VPN for low ping and fast CDN downloads.
+  - PROCESS-PATH-REGEX,(?i)\\Steam(Library)?\\,DIRECT
+  - PROCESS-PATH-REGEX,(?i)\\steamapps\\common\\,DIRECT
+  - PROCESS-PATH-REGEX,(?i)/Library/Application Support/Steam/,DIRECT
+  - PROCESS-PATH-REGEX,(?i)/Steam\.app/,DIRECT
+  # Direct SSH access to your own VPN servers.
+  - IP-CIDR,__RELAY_IP__/32,DIRECT,no-resolve
+  - IP-CIDR,__EGRESS_IP__/32,DIRECT,no-resolve
+  - GEOIP,private,DIRECT,no-resolve
+  # Domains blocked in Russia go through the tunnel (before RU direct rules).
+  - RULE-SET,ru-blocked,PROXY
+  # Russian domains go direct from your device (avoids datacenter IP blocks).
+  - DOMAIN-SUFFIX,ru,DIRECT
+  - DOMAIN-SUFFIX,su,DIRECT
+  - DOMAIN-SUFFIX,xn--p1ai,DIRECT
+  - GEOSITE,category-ru,DIRECT
+  - GEOSITE,category-gov-ru,DIRECT
+  # Drop UDP 443/80 so browsers fall back to TCP cleanly.
+  - AND,((NETWORK,UDP),(DST-PORT,443/80)),REJECT
+  # Russian IPs go direct.
+  - GEOIP,RU,DIRECT
+  # Everything else goes through RU relay -> EU egress.
+  - MATCH,PROXY

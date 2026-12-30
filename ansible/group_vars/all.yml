@@ -1,0 +1,28 @@
+---
+admin_user: vpnadmin
+ssh_port: 55
+ssh_pubkey_file: "{{ playbook_dir }}/../keys/id_ed25519.pub"
+
+base_run_upgrade: true
+reboot_after_upgrade: true
+
+# Swapfile auto-created when total RAM < 1024 MiB.
+base_ensure_swapfile: true
+base_swapfile_size_mb: 1024
+
+# fail2ban defaults (systemd backend, nftables ban).
+fail2ban_bantime: 1h
+fail2ban_bantime_maxtime: 1w
+fail2ban_findtime: 10m
+fail2ban_maxretry: 5
+fail2ban_ignoreip: []
+
+# journald cap (prevents disk fill on small VPSes).
+journald_system_max_use: 100M
+journald_system_keep_free: 500M
+
+extra_tcp_ports: []
+extra_udp_ports: []
+
+xray_version: "26.3.27"
+xray_debug_access_log: false

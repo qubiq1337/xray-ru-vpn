@@ -1,0 +1,10 @@
+# Managed by Ansible (xray-ru-vpn/base). Do not edit by hand.
+[Unit]
+Description=Run daily scheduled reboot
+
+[Timer]
+OnCalendar={{ base_daily_reboot_calendar }}
+Persistent=false
+
+[Install]
+WantedBy=timers.target

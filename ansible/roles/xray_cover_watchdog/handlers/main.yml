@@ -1,0 +1,9 @@
+---
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: restart xray-cover-watchdog timer
+  ansible.builtin.systemd:
+    name: xray-cover-watchdog.timer
+    state: restarted

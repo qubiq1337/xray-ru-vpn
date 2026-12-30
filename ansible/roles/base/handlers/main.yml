@@ -1,0 +1,24 @@
+---
+- name: reload sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: true
+
+- name: restart journald
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+
+- name: restart fail2ban
+  ansible.builtin.systemd:
+    name: fail2ban
+    state: restarted
+
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# Keep sshd restart last so port/auth changes happen after all other handlers finish.
+- name: restart sshd
+  ansible.builtin.systemd:
+    name: ssh
+    state: restarted

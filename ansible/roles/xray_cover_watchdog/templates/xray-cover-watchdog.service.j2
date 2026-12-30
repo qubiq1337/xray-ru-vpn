@@ -1,0 +1,10 @@
+[Unit]
+Description=Xray Reality cover-domain health watchdog and auto-failover
+Wants=network-online.target
+After=network-online.target xray.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/xray-cover-watchdog.py
+TimeoutStartSec=180
+Nice=10

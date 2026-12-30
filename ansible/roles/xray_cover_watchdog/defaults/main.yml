@@ -1,0 +1,40 @@
+---
+xray_cover_watchdog_enabled: true
+xray_cover_watchdog_role: "egress"
+xray_cover_watchdog_public_ipv4: "{{ ansible_host | default(ansible_facts['default_ipv4']['address'] | default('')) }}"
+xray_cover_watchdog_fallback_covers: []
+
+xray_cover_watchdog_banned_domains:
+  - microsoft.com
+  - apple.com
+  - icloud.com
+  - cloudflare.com
+  - google.com
+  - vk.com
+  - ozon.ru
+  - yandex.ru
+  - yandex.com
+  - yandex.net
+  - ya.ru
+  - sberbank.ru
+  - gosuslugi.ru
+  - mail.ru
+  - wildberries.ru
+  - avito.ru
+  - wikipedia.org
+
+# Health & failover thresholds
+xray_cover_watchdog_interval: "3min"
+xray_cover_watchdog_fail_threshold: 2
+xray_cover_watchdog_cooldown_minutes: 30
+xray_cover_watchdog_min_cert_days_healthy: 3
+xray_cover_watchdog_min_cert_days_candidate: 14
+
+# Optional Caddy re-render command (set automatically on relays with caddy_sub_enabled)
+xray_cover_watchdog_caddy_render_cmd: []
+
+# Optional Telegram alerts (supply via extra-vars/vault on own servers only; never put personal bot tokens on friend hosts)
+xray_cover_watchdog_telegram_enabled: false
+xray_cover_watchdog_telegram_bot_token: ""
+xray_cover_watchdog_telegram_chat_id: ""
+xray_cover_watchdog_telegram_via_to_vps: false

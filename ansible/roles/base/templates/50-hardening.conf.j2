@@ -1,0 +1,7 @@
+# Managed by Ansible (xray-ru-vpn/base). Do not edit by hand.
+Port {{ ssh_port }}
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowUsers {{ admin_user }}

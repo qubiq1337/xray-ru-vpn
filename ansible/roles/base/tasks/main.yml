@@ -1,0 +1,569 @@
+---
+# ----- 0. Strict pre-flight assertions -----
+- name: Verify Debian 12+ target OS
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == 'Debian'
+      - ansible_facts['distribution_major_version'] | int >= 12
+    fail_msg: "Target must be Debian 12 or newer (got {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_major_version'] }})."
+
+- name: Verify base parameters are valid
+  ansible.builtin.assert:
+    that:
+      - admin_user is string
+      - admin_user | length > 0
+      - admin_user != 'root'
+      - ssh_port | int >= 1
+      - ssh_port | int <= 65535
+      - fail2ban_ignoreip is iterable
+      - fail2ban_ignoreip is not string
+      - base_dns_nameservers is iterable
+      - base_dns_nameservers is not string
+    fail_msg: "Invalid base parameters (check admin_user, ssh_port, fail2ban_ignoreip, base_dns_nameservers)."
+
+- name: Verify local SSH public key exists
+  ansible.builtin.stat:
+    path: "{{ ssh_pubkey_file | expanduser }}"
+  delegate_to: localhost
+  become: false
+  register: base_pubkey_stat
+
+- name: Fail if local SSH public key is missing
+  ansible.builtin.assert:
+    that: base_pubkey_stat.stat.exists
+    fail_msg: "SSH public key not found at {{ ssh_pubkey_file }}."
+
+# ----- 0b. Optional DNS resolvers (before apt/network operations!) -----
+- name: Check if /etc/resolv.conf is a symlink (e.g. managed by resolvconf)
+  ansible.builtin.stat:
+    path: /etc/resolv.conf
+  register: base_resolv_stat
+  when: base_dns_nameservers | length > 0
+
+- name: Configure /etc/resolv.conf nameservers directly when not a symlink
+  ansible.builtin.copy:
+    dest: /etc/resolv.conf
+    content: |
+      {% for ns in base_dns_nameservers %}
+      nameserver {{ ns }}
+      {% endfor %}
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - base_dns_nameservers | length > 0
+    - not (base_resolv_stat.stat.islnk | default(false))
+
+- name: Check if /etc/network/interfaces exists
+  ansible.builtin.stat:
+    path: /etc/network/interfaces
+  register: base_eni_stat
+  when: base_dns_nameservers | length > 0
+
+- name: Persist dns-nameservers in /etc/network/interfaces when present
+  ansible.builtin.replace:
+    path: /etc/network/interfaces
+    regexp: '^(\s*dns-nameservers\s+).*$'
+    replace: '\g<1>{{ base_dns_nameservers | join(" ") }}'
+  register: base_eni_dns_changed
+  when:
+    - base_dns_nameservers | length > 0
+    - base_eni_stat.stat.exists | default(false)
+
+- name: Update resolvconf when /etc/resolv.conf is managed by resolvconf
+  ansible.builtin.shell: |
+    set -euo pipefail
+    dev="{{ ansible_facts['default_ipv4']['interface'] | default('ens3') }}"
+    printf '%s\n' {% for ns in base_dns_nameservers %}"nameserver {{ ns }}" {% endfor %} | resolvconf -a "${dev}.inet"
+    resolvconf -u
+  args:
+    executable: /bin/bash
+  when:
+    - base_dns_nameservers | length > 0
+    - base_resolv_stat.stat.islnk | default(false)
+    - base_eni_dns_changed.changed | default(false)
+  changed_when: true
+
+# ----- 1. System update & upgrade -----
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  when: base_run_upgrade | bool
+
+- name: Run apt dist-upgrade
+  ansible.builtin.apt:
+    upgrade: dist
+    autoremove: true
+  register: base_upgrade_result
+  when: base_run_upgrade | bool
+
+- name: Reboot after dist-upgrade if packages changed
+  ansible.builtin.reboot:
+    msg: "Reboot after dist-upgrade"
+    reboot_timeout: 600
+  when:
+    - base_run_upgrade | bool
+    - reboot_after_upgrade | bool
+    - base_upgrade_result is defined
+    - base_upgrade_result.changed
+
+# ----- 2. Hostname, timezone, swapfile -----
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ target_hostname }}"
+  when: target_hostname | length > 0
+
+- name: Ensure target hostname resolves in /etc/hosts
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s+'
+    line: "127.0.1.1 {{ target_hostname }}"
+    state: present
+  when: target_hostname | length > 0
+
+- name: Check current timezone
+  ansible.builtin.command: timedatectl show -p Timezone --value
+  register: base_current_tz
+  changed_when: false
+  check_mode: false
+  when: target_timezone | length > 0
+
+- name: Set timezone
+  ansible.builtin.command: "timedatectl set-timezone {{ target_timezone }}"
+  when:
+    - target_timezone | length > 0
+    - (base_current_tz.stdout | default('')) != target_timezone
+  changed_when: true
+
+- name: Check if swapfile already exists
+  ansible.builtin.stat:
+    path: "{{ base_swapfile_path }}"
+  register: base_swapfile_stat
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+
+- name: Create swapfile on low-RAM hosts
+  ansible.builtin.command:
+    cmd: "fallocate -l {{ base_swapfile_size_mb }}M {{ base_swapfile_path }}"
+    creates: "{{ base_swapfile_path }}"
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+    - not base_swapfile_stat.stat.exists
+
+- name: Set swapfile permissions
+  ansible.builtin.file:
+    path: "{{ base_swapfile_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+
+- name: Format swapfile if needed
+  ansible.builtin.command: "mkswap {{ base_swapfile_path }}"
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+    - not base_swapfile_stat.stat.exists
+  changed_when: true
+
+- name: Enable swapfile in /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: "^{{ base_swapfile_path | regex_escape }}\\s+"
+    line: "{{ base_swapfile_path }} none swap sw 0 0"
+    state: present
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+
+- name: Activate swapfile if not active
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if ! swapon --show=NAME --noheadings | grep -qx '{{ base_swapfile_path }}'; then
+      swapon '{{ base_swapfile_path }}'
+      echo "CHANGED"
+    fi
+  args:
+    executable: /bin/bash
+  register: base_swapon_result
+  changed_when: "'CHANGED' in (base_swapon_result.stdout | default(''))"
+  when:
+    - base_ensure_swapfile | bool
+    - ansible_facts['memtotal_mb'] | int < base_swap_ram_threshold_mb | int
+
+# ----- 3. Admin user & passwordless sudo -----
+- name: Ensure sudo package and group exist
+  ansible.builtin.apt:
+    name: sudo
+    state: present
+
+- name: Ensure sudo group exists
+  ansible.builtin.group:
+    name: sudo
+    state: present
+
+- name: Create admin user
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: sudo
+    append: true
+    shell: /bin/bash
+    create_home: true
+    state: present
+  register: base_admin_user
+
+- name: Configure passwordless sudo for %sudo
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/10-sudo-nopasswd
+    content: "%sudo ALL=(ALL:ALL) NOPASSWD:ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "visudo -cf %s"
+
+- name: Ensure /etc/sudoers includes /etc/sudoers.d
+  ansible.builtin.lineinfile:
+    path: /etc/sudoers
+    regexp: "^[@#]includedir /etc/sudoers\\.d$"
+    line: "@includedir /etc/sudoers.d"
+    state: present
+    validate: "visudo -cf %s"
+
+- name: Ensure ~/.ssh directory exists for admin user
+  ansible.builtin.file:
+    path: "{{ base_admin_user.home }}/.ssh"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Install authorized SSH public key for admin user
+  ansible.builtin.lineinfile:
+    path: "{{ base_admin_user.home }}/.ssh/authorized_keys"
+    line: "{{ lookup('file', ssh_pubkey_file | expanduser) | trim }}"
+    create: true
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0600"
+    state: present
+
+# ----- 4. Unattended security upgrades (no auto-reboot) -----
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name:
+      - unattended-upgrades
+      - apt-listchanges
+    state: present
+
+- name: Configure 20auto-upgrades
+  ansible.builtin.template:
+    src: 20auto-upgrades.j2
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+# ----- 5. Sysctl hardening + BBR + fq -----
+- name: Write sysctl network & kernel hardening (90-hardening.conf)
+  ansible.builtin.template:
+    src: 90-hardening.conf.j2
+    dest: /etc/sysctl.d/90-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload sysctl
+
+- name: Persist tcp_bbr module load
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/bbr.conf
+    content: "tcp_bbr\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load tcp_bbr kernel module
+  ansible.builtin.command: modprobe tcp_bbr
+  changed_when: false
+
+- name: Write BBR + fq sysctl (91-bbr.conf)
+  ansible.builtin.template:
+    src: 91-bbr.conf.j2
+    dest: /etc/sysctl.d/91-bbr.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload sysctl
+
+- name: Ensure iproute2 is installed (for tc qdisc)
+  ansible.builtin.apt:
+    name: iproute2
+    state: present
+
+- name: Ensure live root qdisc on default IPv4 interface is fq
+  ansible.builtin.shell: |
+    set -euo pipefail
+    dev="{{ ansible_facts['default_ipv4']['interface'] }}"
+    if ! /usr/sbin/tc qdisc show dev "$dev" | grep -q "qdisc fq "; then
+      /usr/sbin/tc qdisc replace dev "$dev" root fq
+      echo "CHANGED"
+    fi
+  args:
+    executable: /bin/bash
+  register: base_tc_qdisc
+  changed_when: "'CHANGED' in (base_tc_qdisc.stdout | default(''))"
+  when:
+    - ansible_facts['default_ipv4'] is defined
+    - ansible_facts['default_ipv4']['interface'] is defined
+
+# ----- 6. journald size cap -----
+- name: Ensure /etc/systemd/journald.conf.d exists
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write journald size cap (50-size.conf)
+  ansible.builtin.template:
+    src: journald-50-size.conf.j2
+    dest: /etc/systemd/journald.conf.d/50-size.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart journald
+
+# ----- 7. UFW firewall (IPv6 on, logging off, applied BEFORE sshd restart) -----
+- name: Install ufw
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+
+- name: Ensure IPv6 is enabled in /etc/default/ufw
+  ansible.builtin.lineinfile:
+    path: /etc/default/ufw
+    regexp: "^IPV6="
+    line: "IPV6=yes"
+    state: present
+
+- name: Check current ufw status
+  ansible.builtin.command: ufw status verbose
+  register: base_ufw_status
+  changed_when: false
+  check_mode: false
+
+- name: Configure ufw default policies and disable logging
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw default deny routed
+    ufw logging off
+  args:
+    executable: /bin/bash
+  changed_when: >
+    'Default: deny (incoming), allow (outgoing),' not in (base_ufw_status.stdout | default(''))
+    or ('deny (routed)' not in (base_ufw_status.stdout | default(''))
+        and 'disabled (routed)' not in (base_ufw_status.stdout | default('')))
+    or 'Logging: off' not in (base_ufw_status.stdout | default(''))
+
+- name: Compute allowed UFW TCP ports (keep current bootstrap ansible_port open until sshd moves)
+  ansible.builtin.set_fact:
+    base_ufw_permanent_tcp_ports: >-
+      {{ ([ssh_port | int] + (ufw_role_tcp_ports | map('int') | list) + (extra_tcp_ports | map('int') | list)) | unique }}
+    base_ufw_effective_tcp_ports: >-
+      {{ ([ssh_port | int, ansible_port | default(ssh_port) | int] + (ufw_role_tcp_ports | map('int') | list) + (extra_tcp_ports | map('int') | list)) | unique }}
+
+- name: Allow SSH, role TCP ports, and extra TCP ports in ufw
+  ansible.builtin.command: "ufw allow {{ item }}/tcp"
+  loop: "{{ base_ufw_effective_tcp_ports }}"
+  register: base_ufw_tcp
+  changed_when: "'Skipping adding existing rule' not in (base_ufw_tcp.stdout | default(''))"
+
+- name: Allow extra UDP ports in ufw
+  ansible.builtin.command: "ufw allow {{ item }}/udp"
+  loop: "{{ extra_udp_ports | map('int') | list | unique }}"
+  register: base_ufw_udp
+  changed_when: "'Skipping adding existing rule' not in (base_ufw_udp.stdout | default(''))"
+
+- name: Remove temporary bootstrap port 22/tcp rule once connected on hardened ssh_port
+  ansible.builtin.command: "ufw --force delete allow 22/tcp"
+  register: base_ufw_del_22
+  when:
+    - ansible_port | default(ssh_port) | int == ssh_port | int
+    - 22 not in base_ufw_permanent_tcp_ports
+    - "'22/tcp' in (base_ufw_status.stdout | default(''))"
+  changed_when: "'Rule deleted' in (base_ufw_del_22.stdout | default(''))"
+
+- name: Arm rollback timer and enable ufw if currently inactive
+  ansible.builtin.shell: |
+    set -euo pipefail
+    systemd-run --on-active={{ ufw_rollback_seconds }} --unit=ufw-rollback ufw --force disable
+    ufw --force enable
+  args:
+    executable: /bin/bash
+  when: "'Status: active' not in (base_ufw_status.stdout | default(''))"
+  changed_when: true
+
+- name: Disarm ufw rollback timer after confirming SSH session survived
+  ansible.builtin.command: systemctl stop ufw-rollback.timer
+  when: "'Status: active' not in (base_ufw_status.stdout | default(''))"
+  failed_when: false
+  changed_when: false
+
+- name: Flush sysctl/journald handlers before sshd hardening
+  ansible.builtin.meta: flush_handlers
+
+# ----- 8. Strict sshd hardening (clean provider drop-ins first!) -----
+- name: Ensure /etc/ssh/sshd_config.d exists
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Find unmanaged sshd_config.d drop-ins that could override hardening
+  ansible.builtin.find:
+    paths: /etc/ssh/sshd_config.d
+    patterns: "*.conf"
+    excludes:
+      - "50-hardening.conf"
+      - "60-extra-hardening.conf"
+  register: base_unmanaged_sshd_dropins
+
+- name: Create backup directory for unmanaged sshd drop-ins
+  ansible.builtin.file:
+    path: "/root/sshd-backup-{{ ansible_facts['date_time']['date'] }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: base_unmanaged_sshd_dropins.matched | int > 0
+
+- name: Back up unmanaged sshd drop-ins before removing
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "/root/sshd-backup-{{ ansible_facts['date_time']['date'] }}/{{ item.path | basename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ base_unmanaged_sshd_dropins.files }}"
+  when: base_unmanaged_sshd_dropins.matched | int > 0
+
+- name: Remove unmanaged sshd drop-ins (prevents lexical first-value-wins overrides)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ base_unmanaged_sshd_dropins.files }}"
+  when: base_unmanaged_sshd_dropins.matched | int > 0
+  notify: restart sshd
+
+- name: Write sshd 50-hardening.conf
+  ansible.builtin.template:
+    src: 50-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/50-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart sshd
+
+- name: Write sshd 60-extra-hardening.conf
+  ansible.builtin.template:
+    src: 60-extra-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/60-extra-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart sshd
+
+- name: Disable ssh.socket if present (prevents socket activation overriding custom ssh_port)
+  ansible.builtin.systemd:
+    name: ssh.socket
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Validate merged sshd configuration before restarting ssh
+  ansible.builtin.command: sshd -t
+  changed_when: false
+  check_mode: false
+
+- name: Read effective sshd configuration (verifies no main-file overrides)
+  ansible.builtin.command: sshd -T
+  register: base_sshd_effective
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert effective sshd configuration enforces hardening
+  ansible.builtin.assert:
+    that:
+      - ("port " ~ (ssh_port | string)) in base_sshd_effective.stdout_lines
+      - "'permitrootlogin no' in base_sshd_effective.stdout_lines"
+      - "'passwordauthentication no' in base_sshd_effective.stdout_lines"
+      - "'kbdinteractiveauthentication no' in base_sshd_effective.stdout_lines"
+      - ("allowusers " ~ admin_user) in base_sshd_effective.stdout_lines
+    fail_msg: >-
+      Effective sshd -T config does not match hardening (check /etc/ssh/sshd_config for
+      directives placed above Include /etc/ssh/sshd_config.d/*.conf).
+  when: not ansible_check_mode
+
+# ----- 9. fail2ban (systemd backend, nftables ban) -----
+- name: Install fail2ban and python3-systemd
+  ansible.builtin.apt:
+    name:
+      - fail2ban
+      - python3-systemd
+      - nftables
+    state: present
+
+- name: Write /etc/fail2ban/jail.local
+  ansible.builtin.template:
+    src: jail.local.j2
+    dest: /etc/fail2ban/jail.local
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart fail2ban
+
+- name: Enable and start fail2ban
+  ansible.builtin.systemd:
+    name: fail2ban
+    enabled: true
+    state: started
+
+# ----- 10. Optional daily reboot timer (RU relays) -----
+- name: Install daily-reboot systemd units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: daily-reboot.service.j2, dest: daily-reboot.service }
+    - { src: daily-reboot.timer.j2, dest: daily-reboot.timer }
+  when: base_daily_reboot_enabled | bool
+  notify: reload systemd
+
+- name: Enable and start daily-reboot.timer
+  ansible.builtin.systemd:
+    name: daily-reboot.timer
+    daemon_reload: true
+    enabled: true
+    state: started
+  when: base_daily_reboot_enabled | bool
+
+- name: Disable daily-reboot.timer when not enabled
+  ansible.builtin.systemd:
+    name: daily-reboot.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not (base_daily_reboot_enabled | bool)

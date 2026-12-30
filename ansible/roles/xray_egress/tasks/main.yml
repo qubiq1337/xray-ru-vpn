@@ -1,0 +1,139 @@
+---
+# ----- 0. Strict Reality & topology assertions -----
+- name: Assert egress Reality parameters and secrets are provided
+  ansible.builtin.assert:
+    that:
+      - xray_egress_dest is string
+      - "':' in xray_egress_dest"
+      - xray_egress_server_names is iterable
+      - xray_egress_server_names is not string
+      - xray_egress_server_names | length > 0
+      - xray_egress_dest.split(':')[0] in xray_egress_server_names
+      - xray_egress_private_key | length > 0
+      - xray_egress_short_ids | length > 0
+      - xray_egress_transit_uuid | length > 0
+    fail_msg: >-
+      Missing or invalid xray_egress parameters. Ensure xray_egress_dest (<host>:443),
+      xray_egress_server_names (containing dest host), xray_egress_private_key,
+      xray_egress_short_ids, and xray_egress_transit_uuid are set.
+  no_log: true
+
+- name: Assert no nested Vision on egress transit client (flow MUST be empty)
+  ansible.builtin.assert:
+    that:
+      - xray_egress_transit_flow == ""
+    fail_msg: "xray_egress_transit_flow must be empty (nested xtls-rprx-vision stalls over WAN)."
+
+- name: Reject banned brand/default-cert domains in egress cover serverNames
+  ansible.builtin.assert:
+    that:
+      - item.0 | lower != item.1 | lower
+      - not ((item.0 | lower).endswith('.' ~ (item.1 | lower)))
+      - not ((item.0 | lower) is match('^(.+\\.)?yandex\\.'))
+    fail_msg: "Banned Reality cover domain '{{ item.0 }}' matches '{{ item.1 }}' or yandex.*. Pick a clean co-located host with RealiTLScanner."
+  loop: "{{ xray_egress_server_names | product(xray_banned_cover_domains) | list }}"
+
+# ----- 1. Install Xray via official XTLS/Xray-install -----
+- name: Install prerequisites for Xray
+  ansible.builtin.apt:
+    name:
+      - curl
+      - unzip
+      - ca-certificates
+    state: present
+
+- name: Check installed Xray version
+  ansible.builtin.command: /usr/local/bin/xray version
+  register: xray_egress_installed_ver
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Install or update Xray binary
+  ansible.builtin.shell: |
+    set -euo pipefail
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp"
+    {% if xray_version != 'latest' %}
+    bash "$tmp" install --version "{{ xray_version }}"
+    {% else %}
+    bash "$tmp" install
+    {% endif %}
+  args:
+    executable: /bin/bash
+  when: >
+    xray_egress_installed_ver.rc != 0
+    or (xray_version != 'latest' and ('Xray ' ~ xray_version) not in xray_egress_installed_ver.stdout)
+  notify: restart xray
+
+# ----- 2. Mandatory network-online systemd drop-in -----
+- name: Ensure xray.service.d directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/xray.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install 20-wait-network.conf drop-in for xray.service
+  ansible.builtin.template:
+    src: 20-wait-network.conf.j2
+    dest: /etc/systemd/system/xray.service.d/20-wait-network.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - reload systemd
+    - restart xray
+
+# ----- 3. Render & validate egress Xray config -----
+- name: Detect xray service group (xray on newer Xray-install, nogroup on older installs)
+  ansible.builtin.shell: |
+    grp="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/xray.service 2>/dev/null || true)"
+    if [ -n "$grp" ]; then
+      echo "$grp"
+    elif getent group xray >/dev/null 2>&1; then
+      echo xray
+    else
+      echo nogroup
+    fi
+  args:
+    executable: /bin/bash
+  register: xray_egress_service_group
+  changed_when: false
+  check_mode: false
+
+- name: Write /usr/local/etc/xray/config.json
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /usr/local/etc/xray/config.json
+    owner: root
+    group: "{{ xray_egress_service_group.stdout | trim }}"
+    mode: "0640"
+    validate: "/usr/local/bin/xray -test -format json -config %s"
+  no_log: true
+  notify: restart xray
+
+- name: Ensure xray service is enabled
+  ansible.builtin.systemd:
+    name: xray
+    enabled: true
+
+- name: Flush handlers to explicitly restart xray after config write
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure xray service is running
+  ansible.builtin.systemd:
+    name: xray
+    state: started
+
+- name: Verify Xray is listening on TCP {{ xray_egress_listen_port }}
+  ansible.builtin.shell: "ss -tln | grep -qE ':{{ xray_egress_listen_port }}(\\s|$)'"
+  args:
+    executable: /bin/bash
+  register: xray_egress_listen_check
+  retries: 10
+  delay: 1
+  until: xray_egress_listen_check.rc == 0
+  changed_when: false

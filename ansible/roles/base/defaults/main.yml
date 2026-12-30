@@ -1,0 +1,41 @@
+---
+admin_user: vpnadmin
+ssh_port: 55
+ssh_pubkey_file: ~/.ssh/id_ed25519.pub
+
+target_hostname: ""
+target_timezone: ""
+
+# Optional DNS nameservers (e.g. ["77.88.8.8", "77.88.8.1", "9.9.9.9"] on RU relays
+# where upstream drops UDP/53 to 8.8.8.8 / 8.8.4.4 / 1.1.1.1).
+base_dns_nameservers: []
+
+base_run_upgrade: true
+reboot_after_upgrade: true
+
+base_ensure_swapfile: true
+base_swap_ram_threshold_mb: 1024
+base_swapfile_size_mb: 1024
+base_swapfile_path: /swapfile
+
+# UFW: IPv6 enabled, logging off, deny incoming / allow outgoing / deny routed.
+ufw_role_tcp_ports:
+  - 443
+extra_tcp_ports: []
+extra_udp_ports: []
+ufw_rollback_seconds: 300
+
+# fail2ban: systemd backend, nftables ban, incrementing bantime, jump host ignoreip.
+fail2ban_bantime: 1h
+fail2ban_bantime_maxtime: 1w
+fail2ban_findtime: 10m
+fail2ban_maxretry: 5
+fail2ban_ignoreip: []
+
+# journald cap
+journald_system_max_use: 100M
+journald_system_keep_free: 500M
+
+# Optional daily reboot timer (enabled on RU relays at 05:00 local time).
+base_daily_reboot_enabled: false
+base_daily_reboot_calendar: "*-*-* 05:00:00"

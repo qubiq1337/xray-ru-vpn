@@ -1,0 +1,199 @@
+---
+# ----- 0. Strict Reality, sniffing & nested-vision assertions -----
+- name: Assert relay Reality and to-vps parameters are provided
+  ansible.builtin.assert:
+    that:
+      - xray_relay_dest is string
+      - "':' in xray_relay_dest"
+      - xray_relay_server_names is iterable
+      - xray_relay_server_names is not string
+      - xray_relay_server_names | length > 0
+      - xray_relay_dest.split(':')[0] in xray_relay_server_names
+      - xray_relay_private_key | length > 0
+      - xray_relay_short_ids | length > 0
+      - xray_relay_client_uuid | length > 0
+      - xray_to_vps_address | length > 0
+      - xray_to_vps_uuid | length > 0
+      - xray_to_vps_public_key | length > 0
+      - xray_to_vps_short_id | length > 0
+      - xray_to_vps_server_name | length > 0
+    fail_msg: >-
+      Missing or invalid xray_relay parameters. Ensure relay inbound Reality settings
+      and to-vps egress parameters are set (via Vault or --extra-vars).
+  no_log: true
+
+- name: Assert mandatory relay invariants (sniffing enabled, no nested Vision)
+  ansible.builtin.assert:
+    that:
+      - xray_relay_sniffing_enabled | bool
+      - xray_to_vps_flow == ""
+    fail_msg: >-
+      Relay invariant violated: xray_relay_sniffing_enabled must be true (prevents by-IP
+      geo-split leaks) and xray_to_vps_flow must be "" (prevents nested Vision WAN stalls).
+
+- name: Reject banned brand/default-cert domains in relay and to-vps cover names
+  ansible.builtin.assert:
+    that:
+      - item.0 | lower != item.1 | lower
+      - not ((item.0 | lower).endswith('.' ~ (item.1 | lower)))
+      - not ((item.0 | lower) is match('^(.+\\.)?yandex\\.'))
+    fail_msg: "Banned Reality cover domain '{{ item.0 }}' matches '{{ item.1 }}' or yandex.*. Pick a clean co-located host with RealiTLScanner."
+  loop: "{{ (xray_relay_server_names + [xray_to_vps_server_name]) | product(xray_banned_cover_domains) | list }}"
+
+# ----- 1. Install Xray via official XTLS/Xray-install -----
+- name: Install prerequisites for Xray and geo updates
+  ansible.builtin.apt:
+    name:
+      - curl
+      - unzip
+      - ca-certificates
+    state: present
+
+- name: Check installed Xray version
+  ansible.builtin.command: /usr/local/bin/xray version
+  register: xray_relay_installed_ver
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Install or update Xray binary
+  ansible.builtin.shell: |
+    set -euo pipefail
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp"
+    {% if xray_version != 'latest' %}
+    bash "$tmp" install --version "{{ xray_version }}"
+    {% else %}
+    bash "$tmp" install
+    {% endif %}
+  args:
+    executable: /bin/bash
+  when: >
+    xray_relay_installed_ver.rc != 0
+    or (xray_version != 'latest' and ('Xray ' ~ xray_version) not in xray_relay_installed_ver.stdout)
+  notify: restart xray
+
+# ----- 2. Install runetfreedom RU geoip/geosite dats + daily timer -----
+- name: Install /usr/local/bin/update-xray-geo.sh
+  ansible.builtin.template:
+    src: update-xray-geo.sh.j2
+    dest: /usr/local/bin/update-xray-geo.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check if runetfreedom geoip.dat and geosite.dat are installed (not stock v2fly dats)
+  ansible.builtin.shell: |
+    test -f /usr/local/share/xray/geoip.dat \
+      && test -f /usr/local/share/xray/geosite.dat \
+      && grep -qai "RU-AVAILABLE-ONLY-INSIDE" /usr/local/share/xray/geosite.dat
+  args:
+    executable: /bin/bash
+  register: xray_relay_geo_check
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Download initial runetfreedom geo dats (before xray -test validates category tags)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    install -d -m 0755 /usr/local/share/xray
+    curl -fsSL -m 120 -o /usr/local/share/xray/geoip.dat.tmp "{{ xray_geo_release_base_url }}/geoip.dat"
+    curl -fsSL -m 120 -o /usr/local/share/xray/geosite.dat.tmp "{{ xray_geo_release_base_url }}/geosite.dat"
+    mv /usr/local/share/xray/geoip.dat.tmp /usr/local/share/xray/geoip.dat
+    mv /usr/local/share/xray/geosite.dat.tmp /usr/local/share/xray/geosite.dat
+    chmod 0644 /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat
+  args:
+    executable: /bin/bash
+  when: xray_relay_geo_check.rc != 0
+  changed_when: true
+
+- name: Install xray-geo-update systemd units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: xray-geo-update.service.j2, dest: xray-geo-update.service }
+    - { src: xray-geo-update.timer.j2, dest: xray-geo-update.timer }
+  notify: reload systemd
+
+# ----- 3. Mandatory network-online systemd drop-in -----
+- name: Ensure xray.service.d directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/xray.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install 20-wait-network.conf drop-in for xray.service
+  ansible.builtin.template:
+    src: 20-wait-network.conf.j2
+    dest: /etc/systemd/system/xray.service.d/20-wait-network.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - reload systemd
+    - restart xray
+
+# ----- 4. Render & validate relay Xray config (also validates runetfreedom tags) -----
+- name: Detect xray service group (xray on newer Xray-install, nogroup on older installs)
+  ansible.builtin.shell: |
+    grp="$(awk -F= '/^Group=/{print $2; exit}' /etc/systemd/system/xray.service 2>/dev/null || true)"
+    if [ -n "$grp" ]; then
+      echo "$grp"
+    elif getent group xray >/dev/null 2>&1; then
+      echo xray
+    else
+      echo nogroup
+    fi
+  args:
+    executable: /bin/bash
+  register: xray_relay_service_group
+  changed_when: false
+  check_mode: false
+
+- name: Write /usr/local/etc/xray/config.json
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /usr/local/etc/xray/config.json
+    owner: root
+    group: "{{ xray_relay_service_group.stdout | trim }}"
+    mode: "0640"
+    validate: "/usr/local/bin/xray -test -format json -config %s"
+  no_log: true
+  notify: restart xray
+
+- name: Ensure xray service and geo-update timer are enabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+  loop:
+    - xray
+    - xray-geo-update.timer
+
+- name: Flush handlers to reload systemd and explicitly restart xray
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure xray and xray-geo-update.timer are active
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+  loop:
+    - xray
+    - xray-geo-update.timer
+
+- name: Verify Xray is listening on TCP {{ xray_relay_listen_port }}
+  ansible.builtin.shell: "ss -tln | grep -qE ':{{ xray_relay_listen_port }}(\\s|$)'"
+  args:
+    executable: /bin/bash
+  register: xray_relay_listen_check
+  retries: 15
+  delay: 1
+  until: xray_relay_listen_check.rc == 0
+  changed_when: false

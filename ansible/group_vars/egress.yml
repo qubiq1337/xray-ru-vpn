@@ -1,0 +1,6 @@
+---
+target_hostname: vpn-egress
+target_timezone: UTC
+base_daily_reboot_enabled: false
+ufw_role_tcp_ports:
+  - 443

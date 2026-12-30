@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Xray Reality cover-domain watchdog every {{ xray_cover_watchdog_interval }}
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{ xray_cover_watchdog_interval }}
+RandomizedDelaySec=20s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

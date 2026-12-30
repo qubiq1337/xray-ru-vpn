@@ -1,0 +1,15 @@
+{
+  "role": {{ xray_cover_watchdog_role | to_json }},
+  "host_label": {{ target_hostname | default(inventory_hostname) | to_json }},
+  "public_ipv4": {{ xray_cover_watchdog_public_ipv4 | to_json }},
+  "fallback_covers": {{ xray_cover_watchdog_fallback_covers | to_json }},
+  "banned_domains": {{ xray_cover_watchdog_banned_domains | to_json }},
+  "fail_threshold": {{ xray_cover_watchdog_fail_threshold | int }},
+  "cooldown_minutes": {{ xray_cover_watchdog_cooldown_minutes | int }},
+  "min_cert_days_healthy": {{ xray_cover_watchdog_min_cert_days_healthy | int }},
+  "min_cert_days_candidate": {{ xray_cover_watchdog_min_cert_days_candidate | int }},
+  "caddy_render_cmd": {{ xray_cover_watchdog_caddy_render_cmd | to_json }},
+  "telegram_env_file": "/etc/xray-cover-watchdog/telegram.env",
+  "telegram_via_to_vps": {{ xray_cover_watchdog_telegram_via_to_vps | bool | to_json }},
+  "state_file": "/var/lib/xray-cover-watchdog/state.json"
+}

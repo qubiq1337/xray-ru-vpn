@@ -1,0 +1,16 @@
+---
+target_hostname: vpn-relay
+target_timezone: Europe/Moscow
+base_daily_reboot_enabled: true
+base_daily_reboot_calendar: "*-*-* 05:00:00"
+
+# RU VPS providers may drop UDP/53 to 8.8.8.8 / 1.1.1.1, stalling Reality handshakes.
+base_dns_nameservers:
+  - "77.88.8.8"
+  - "77.88.8.1"
+  - "9.9.9.9"
+
+ufw_role_tcp_ports:
+  - 443
+
+xray_relay_local_http_enabled: false

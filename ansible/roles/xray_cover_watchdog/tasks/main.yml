@@ -1,0 +1,76 @@
+---
+- name: Ensure xray-cover-watchdog directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/xray-cover-watchdog, mode: "0750" }
+    - { path: /var/lib/xray-cover-watchdog, mode: "0750" }
+
+- name: Install /usr/local/bin/xray-cover-watchdog.py
+  ansible.builtin.copy:
+    src: xray-cover-watchdog.py
+    dest: /usr/local/bin/xray-cover-watchdog.py
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write /etc/xray-cover-watchdog/config.json
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /etc/xray-cover-watchdog/config.json
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Write /etc/xray-cover-watchdog/telegram.env when Telegram credentials are provided
+  ansible.builtin.template:
+    src: telegram.env.j2
+    dest: /etc/xray-cover-watchdog/telegram.env
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when:
+    - xray_cover_watchdog_telegram_enabled | bool
+    - xray_cover_watchdog_telegram_bot_token | length > 0
+    - xray_cover_watchdog_telegram_chat_id | string | length > 0
+
+- name: Remove /etc/xray-cover-watchdog/telegram.env when Telegram notifications are disabled
+  ansible.builtin.file:
+    path: /etc/xray-cover-watchdog/telegram.env
+    state: absent
+  when: not (xray_cover_watchdog_telegram_enabled | bool)
+
+- name: Install xray-cover-watchdog systemd units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: xray-cover-watchdog.service.j2, dest: xray-cover-watchdog.service }
+    - { src: xray-cover-watchdog.timer.j2, dest: xray-cover-watchdog.timer }
+  notify:
+    - reload systemd
+    - restart xray-cover-watchdog timer
+
+- name: Enable and start xray-cover-watchdog.timer
+  ansible.builtin.systemd:
+    name: xray-cover-watchdog.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: xray_cover_watchdog_enabled | bool
+
+- name: Disable xray-cover-watchdog.timer when disabled
+  ansible.builtin.systemd:
+    name: xray-cover-watchdog.timer
+    enabled: false
+    state: stopped
+    daemon_reload: true
+  when: not (xray_cover_watchdog_enabled | bool)

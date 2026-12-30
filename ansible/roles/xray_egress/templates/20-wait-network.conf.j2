@@ -1,0 +1,4 @@
+# Managed by Ansible (xray-ru-vpn/xray_egress). Prevents broken sockets after reboot.
+[Unit]
+Wants=network-online.target
+After=network-online.target

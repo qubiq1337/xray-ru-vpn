@@ -1,0 +1,11 @@
+# Managed by Ansible (xray-ru-vpn/xray_relay). Do not edit by hand.
+[Unit]
+Description=Daily update of Xray runetfreedom geoip/geosite data
+
+[Timer]
+OnCalendar={{ xray_geo_update_calendar }}
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

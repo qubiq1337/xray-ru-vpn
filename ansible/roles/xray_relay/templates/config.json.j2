@@ -1,0 +1,172 @@
+{% set clients = [{'id': xray_relay_client_uuid, 'email': xray_relay_client_email, 'flow': 'xtls-rprx-vision'}] %}
+{% for c in xray_relay_extra_clients %}
+{%   set _ = clients.append({'id': c.id, 'email': c.email, 'flow': c.flow | default('xtls-rprx-vision')}) %}
+{% endfor %}
+{% set log_cfg = {'loglevel': 'warning'} %}
+{% if not (xray_debug_access_log | bool) %}
+{%   set _ = log_cfg.update({'access': 'none'}) %}
+{% endif %}
+{% set inbounds = [
+  {
+    'tag': 'vless-in',
+    'port': xray_relay_listen_port | int,
+    'protocol': 'vless',
+    'settings': {
+      'clients': clients,
+      'decryption': 'none'
+    },
+    'streamSettings': {
+      'network': 'tcp',
+      'security': 'reality',
+      'realitySettings': {
+        'show': false,
+        'dest': xray_relay_dest,
+        'xver': 0,
+        'serverNames': xray_relay_server_names,
+        'privateKey': xray_relay_private_key,
+        'shortIds': xray_relay_short_ids
+      }
+    },
+    'sniffing': {
+      'enabled': true,
+      'destOverride': ['http', 'tls', 'quic'],
+      'routeOnly': false
+    }
+  }
+] %}
+{% set rules = [
+  {
+    'type': 'field',
+    'inboundTag': ['dns-out'],
+    'outboundTag': 'to-vps'
+  }
+] %}
+{% if xray_relay_local_http_enabled | bool %}
+{%   set _ = inbounds.append({
+  'tag': 'local-http',
+  'listen': '127.0.0.1',
+  'port': xray_relay_local_http_port | int,
+  'protocol': 'http'
+}) %}
+{%   set _ = rules.append({
+  'type': 'field',
+  'inboundTag': ['local-http'],
+  'outboundTag': 'to-vps'
+}) %}
+{% endif %}
+{% set _ = rules.extend([
+  {
+    'type': 'field',
+    'ip': ['geoip:private'],
+    'outboundTag': 'direct'
+  },
+  {
+    'type': 'field',
+    'network': 'udp',
+    'port': '443,80',
+    'outboundTag': 'block'
+  },
+  {
+    'type': 'field',
+    'domain': ['geosite:ru-available-only-inside'],
+    'outboundTag': 'direct'
+  },
+  {
+    'type': 'field',
+    'domain': ['geosite:ru-blocked', 'geosite:refilter'],
+    'outboundTag': 'to-vps'
+  },
+  {
+    'type': 'field',
+    'ip': ['geoip:ru-blocked', 'geoip:re-filter'],
+    'outboundTag': 'to-vps'
+  },
+  {
+    'type': 'field',
+    'domain': ['geosite:category-ru', 'geosite:category-gov-ru'],
+    'outboundTag': 'direct'
+  },
+  {
+    'type': 'field',
+    'ip': ['geoip:ru-whitelist'],
+    'outboundTag': 'direct'
+  },
+  {
+    'type': 'field',
+    'network': 'tcp,udp',
+    'outboundTag': 'to-vps'
+  }
+]) %}
+{% set cfg = {
+  'log': log_cfg,
+  'dns': {
+    'tag': 'dns-out',
+    'queryStrategy': 'UseIPv4',
+    'servers': [
+      {
+        'address': 'https://1.1.1.1/dns-query',
+        'domains': ['geosite:ru-blocked', 'geosite:refilter']
+      },
+      {
+        'address': 'https+local://77.88.8.8/dns-query',
+        'domains': [
+          'geosite:ru-available-only-inside',
+          'geosite:category-ru',
+          'geosite:category-gov-ru'
+        ],
+        'skipFallback': true
+      },
+      'https://1.1.1.1/dns-query',
+      'https://8.8.8.8/dns-query'
+    ]
+  },
+  'inbounds': inbounds,
+  'outbounds': [
+    {
+      'tag': 'to-vps',
+      'protocol': 'vless',
+      'settings': {
+        'vnext': [
+          {
+            'address': xray_to_vps_address,
+            'port': xray_to_vps_port | int,
+            'users': [
+              {
+                'id': xray_to_vps_uuid,
+                'encryption': 'none',
+                'flow': ''
+              }
+            ]
+          }
+        ]
+      },
+      'streamSettings': {
+        'network': 'tcp',
+        'security': 'reality',
+        'realitySettings': {
+          'serverName': xray_to_vps_server_name,
+          'fingerprint': xray_to_vps_fingerprint,
+          'publicKey': xray_to_vps_public_key,
+          'shortId': xray_to_vps_short_id,
+          'spiderX': ''
+        }
+      }
+    },
+    {
+      'tag': 'direct',
+      'protocol': 'freedom',
+      'settings': {
+        'domainStrategy': 'UseIPv4'
+      }
+    },
+    {
+      'tag': 'block',
+      'protocol': 'blackhole'
+    }
+  ],
+  'routing': {
+    'domainStrategy': 'IPIfNonMatch',
+    'rules': rules
+  }
+} %}
+{{ cfg | to_nice_json(indent=2) }}

@@ -1,0 +1,53 @@
+---
+xray_version: "26.3.27"
+xray_debug_access_log: false
+
+# Banned cover suffixes (brand/default-cert artifacts & DPI triggers).
+xray_banned_cover_domains:
+  - microsoft.com
+  - apple.com
+  - icloud.com
+  - cloudflare.com
+  - google.com
+  - vk.com
+  - ozon.ru
+  - yandex.ru
+  - yandex.com
+  - yandex.net
+  - ya.ru
+  - sberbank.ru
+  - gosuslugi.ru
+  - mail.ru
+  - wildberries.ru
+  - avito.ru
+  - wikipedia.org
+
+xray_relay_listen_port: 443
+xray_relay_dest: ""
+xray_relay_server_names: []
+xray_relay_private_key: ""
+xray_relay_short_ids: []
+xray_relay_client_uuid: ""
+xray_relay_client_email: "main"
+xray_relay_extra_clients: []
+
+# Sniffing MUST stay enabled on RU relays so by-IP phone connections match geosite rules.
+xray_relay_sniffing_enabled: true
+
+# Outbound to-vps (egress leg) — flow MUST remain "" (no nested Vision).
+xray_to_vps_address: ""
+xray_to_vps_port: 443
+xray_to_vps_uuid: ""
+xray_to_vps_public_key: ""
+xray_to_vps_short_id: ""
+xray_to_vps_server_name: ""
+xray_to_vps_fingerprint: "chrome"
+xray_to_vps_flow: ""
+
+# Optional local HTTP proxy inbound (e.g., for local bots needing egress proxy).
+xray_relay_local_http_enabled: false
+xray_relay_local_http_port: 10809
+
+# runetfreedom geo data & daily auto-update timer.
+xray_geo_release_base_url: "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download"
+xray_geo_update_calendar: "*-*-* 04:00:00"

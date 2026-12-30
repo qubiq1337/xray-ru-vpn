@@ -1,0 +1,37 @@
+---
+xray_version: "26.3.27"
+xray_debug_access_log: false
+
+# Banned cover suffixes (brand/default-cert artifacts & DPI triggers).
+xray_banned_cover_domains:
+  - microsoft.com
+  - apple.com
+  - icloud.com
+  - cloudflare.com
+  - google.com
+  - vk.com
+  - ozon.ru
+  - yandex.ru
+  - yandex.com
+  - yandex.net
+  - ya.ru
+  - sberbank.ru
+  - gosuslugi.ru
+  - mail.ru
+  - wildberries.ru
+  - avito.ru
+  - wikipedia.org
+
+xray_egress_listen_port: 443
+xray_egress_dest: ""
+xray_egress_server_names: []
+xray_egress_private_key: ""
+xray_egress_short_ids: []
+
+# Inter-server transit client — flow MUST stay "" (no nested Vision).
+xray_egress_transit_uuid: ""
+xray_egress_transit_email: "ru-relay-transit"
+xray_egress_transit_flow: ""
+
+# Optional direct-phone clients (each dict: {id, email, flow: "xtls-rprx-vision"}).
+xray_egress_direct_clients: []

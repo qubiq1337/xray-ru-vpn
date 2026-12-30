@@ -1,0 +1,469 @@
+---
+# Phase 2: Full Xray Reality EU egress + RU geo-split relay provisioning over hardened SSH (port 55, key-only).
+# Automatically discovers co-located /24 TLS 1.3 + h2 cover domains, generates Reality keys/UUIDs/shortIds
+# (preserving existing ones on re-runs), deploys cover watchdogs, verifies the live chain + geo-split,
+# and renders client VLESS link, QR code, and Clash/Mihomo profile into ./output/.
+
+- name: Finalize firewall cleanup and prerequisites on both servers
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Check current ufw rules
+      ansible.builtin.command: ufw status
+      register: ufw_post_status
+      changed_when: false
+
+    - name: Remove temporary bootstrap SSH port rule if different from hardened ssh_port
+      ansible.builtin.command: "ufw --force delete allow {{ initial_ssh_port | default(22) | int }}/tcp"
+      register: ufw_del_bootstrap_port
+      when:
+        - (initial_ssh_port | default(22) | int) != (ssh_port | int)
+        - (initial_ssh_port | default(22) | int) != 443
+        - ((initial_ssh_port | default(22) | string) ~ '/tcp') in ufw_post_status.stdout
+      changed_when: "'Rule deleted' in (ufw_del_bootstrap_port.stdout | default(''))"
+
+    - name: Ensure prerequisite packages for cover scan and Xray install are present
+      ansible.builtin.apt:
+        name:
+          - curl
+          - unzip
+          - ca-certificates
+          - openssl
+          - python3
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+
+- name: Provision EU egress Xray Reality server
+  hosts: egress
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Check installed Xray version on egress
+      ansible.builtin.command: /usr/local/bin/xray version
+      register: egress_xray_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Install Xray binary on egress (for key generation and Reality inbound)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        tmp="$(mktemp)"
+        trap 'rm -f "$tmp"' EXIT
+        curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp"
+        {% if xray_version != 'latest' %}
+        bash "$tmp" install --version "{{ xray_version }}"
+        {% else %}
+        bash "$tmp" install
+        {% endif %}
+      args:
+        executable: /bin/bash
+      when: >
+        egress_xray_ver.rc != 0
+        or (xray_version != 'latest' and ('Xray ' ~ xray_version) not in egress_xray_ver.stdout)
+
+    - name: Check for existing egress Xray Reality config (idempotent re-runs)
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, os, subprocess
+        path = "/usr/local/etc/xray/config.json"
+        if not os.path.exists(path):
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        cfg = json.load(open(path))
+        ib = next((i for i in cfg.get("inbounds", []) if i.get("port") == 443 and i.get("protocol") == "vless"), None)
+        if not ib:
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        rs = ib.get("streamSettings", {}).get("realitySettings", {})
+        clients = ib.get("settings", {}).get("clients", [])
+        if not rs.get("privateKey") or not rs.get("dest") or not clients:
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        out = subprocess.check_output(["/usr/local/bin/xray", "x25519", "-i", rs["privateKey"]], text=True)
+        pbk = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "public" in l.lower())
+        print(json.dumps({
+            "exists": True,
+            "dest": rs["dest"],
+            "server_names": rs["serverNames"],
+            "private_key": rs["privateKey"],
+            "public_key": pbk,
+            "short_id": rs["shortIds"][0],
+            "transit_uuid": clients[0]["id"],
+        }))
+        PY
+      args:
+        executable: /bin/bash
+      register: egress_existing_raw
+      changed_when: false
+      no_log: true
+
+    - name: Parse existing egress state
+      ansible.builtin.set_fact:
+        egress_existing: "{{ egress_existing_raw.stdout | from_json }}"
+      no_log: true
+
+    - name: Discover co-located TLS 1.3 + h2 cover domain on egress /24
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../scripts/find_cover.py
+        --ip "{{ ansible_host }}"
+        {% if egress_cover_override | default('') | length > 0 %}
+        --override "{{ egress_cover_override }}"
+        {% endif %}
+      args:
+        executable: python3
+      register: egress_cover_scan
+      when: not (egress_existing.exists | bool)
+
+    - name: Generate Reality x25519 keypair, UUID, and shortId on egress
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, secrets, subprocess, uuid
+        out = subprocess.check_output(["/usr/local/bin/xray", "x25519"], text=True)
+        priv = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "private" in l.lower())
+        pub = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "public" in l.lower())
+        print(json.dumps({
+            "private_key": priv,
+            "public_key": pub,
+            "short_id": secrets.token_hex(8),
+            "transit_uuid": str(uuid.uuid4()),
+        }))
+        PY
+      args:
+        executable: /bin/bash
+      register: egress_gen_raw
+      when: not (egress_existing.exists | bool)
+      no_log: true
+
+    - name: Set egress Reality facts (from existing config or newly generated)
+      ansible.builtin.set_fact:
+        egress_cover_info: "{{ (egress_cover_scan.stdout | from_json) if not (egress_existing.exists | bool) else {'primary': egress_existing.server_names[0], 'fallbacks': []} }}"
+        egress_creds: "{{ egress_existing if (egress_existing.exists | bool) else (egress_gen_raw.stdout | from_json) }}"
+      no_log: true
+
+    - name: Export egress variables for xray_egress, watchdog, and relay play
+      ansible.builtin.set_fact:
+        xray_egress_dest: "{{ egress_existing.dest if (egress_existing.exists | bool) else (egress_cover_info.primary ~ ':443') }}"
+        xray_egress_server_names: "{{ egress_existing.server_names if (egress_existing.exists | bool) else [egress_cover_info.primary] }}"
+        xray_egress_private_key: "{{ egress_creds.private_key }}"
+        xray_egress_short_ids:
+          - "{{ egress_creds.short_id }}"
+        xray_egress_transit_uuid: "{{ egress_creds.transit_uuid }}"
+        egress_public_key_fact: "{{ egress_creds.public_key }}"
+        egress_transit_uuid_fact: "{{ egress_creds.transit_uuid }}"
+        egress_short_id_fact: "{{ egress_creds.short_id }}"
+        egress_primary_sni_fact: "{{ egress_existing.server_names[0] if (egress_existing.exists | bool) else egress_cover_info.primary }}"
+        xray_cover_watchdog_fallback_covers: "{{ egress_cover_info.fallbacks | default([]) }}"
+      no_log: true
+
+    - name: Print selected egress cover domain
+      ansible.builtin.debug:
+        msg: "EU egress cover: {{ egress_primary_sni_fact }} (fallbacks: {{ xray_cover_watchdog_fallback_covers }})"
+
+  roles:
+    - role: xray_egress
+    - role: xray_cover_watchdog
+      vars:
+        xray_cover_watchdog_role: "egress"
+        xray_cover_watchdog_telegram_enabled: false
+        xray_cover_watchdog_telegram_via_to_vps: false
+        xray_cover_watchdog_caddy_render_cmd: []
+
+
+- name: Provision RU relay Xray Reality server, verify end-to-end, and render client outputs
+  hosts: relays
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Check installed Xray version on relay
+      ansible.builtin.command: /usr/local/bin/xray version
+      register: relay_xray_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Install Xray binary on relay
+      ansible.builtin.shell: |
+        set -euo pipefail
+        tmp="$(mktemp)"
+        trap 'rm -f "$tmp"' EXIT
+        curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp"
+        {% if xray_version != 'latest' %}
+        bash "$tmp" install --version "{{ xray_version }}"
+        {% else %}
+        bash "$tmp" install
+        {% endif %}
+      args:
+        executable: /bin/bash
+      when: >
+        relay_xray_ver.rc != 0
+        or (xray_version != 'latest' and ('Xray ' ~ xray_version) not in relay_xray_ver.stdout)
+
+    - name: Check for existing relay Xray Reality config (idempotent re-runs)
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, os, subprocess
+        path = "/usr/local/etc/xray/config.json"
+        if not os.path.exists(path):
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        cfg = json.load(open(path))
+        ib = next((i for i in cfg.get("inbounds", []) if i.get("port") == 443 and i.get("protocol") == "vless"), None)
+        if not ib:
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        rs = ib.get("streamSettings", {}).get("realitySettings", {})
+        clients = ib.get("settings", {}).get("clients", [])
+        if not rs.get("privateKey") or not rs.get("dest") or not clients:
+            print(json.dumps({"exists": False}))
+            raise SystemExit(0)
+        out = subprocess.check_output(["/usr/local/bin/xray", "x25519", "-i", rs["privateKey"]], text=True)
+        pbk = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "public" in l.lower())
+        print(json.dumps({
+            "exists": True,
+            "dest": rs["dest"],
+            "server_names": rs["serverNames"],
+            "private_key": rs["privateKey"],
+            "public_key": pbk,
+            "short_id": rs["shortIds"][0],
+            "client_uuid": clients[0]["id"],
+        }))
+        PY
+      args:
+        executable: /bin/bash
+      register: relay_existing_raw
+      changed_when: false
+      no_log: true
+
+    - name: Parse existing relay state
+      ansible.builtin.set_fact:
+        relay_existing: "{{ relay_existing_raw.stdout | from_json }}"
+      no_log: true
+
+    - name: Discover co-located TLS 1.3 + h2 cover domain on relay /24
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../scripts/find_cover.py
+        --ip "{{ ansible_host }}"
+        {% if relay_cover_override | default('') | length > 0 %}
+        --override "{{ relay_cover_override }}"
+        {% endif %}
+      args:
+        executable: python3
+      register: relay_cover_scan
+      when: not (relay_existing.exists | bool)
+
+    - name: Generate Reality x25519 keypair, client UUID, and shortId on relay
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, secrets, subprocess, uuid
+        out = subprocess.check_output(["/usr/local/bin/xray", "x25519"], text=True)
+        priv = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "private" in l.lower())
+        pub = next(l.split(":", 1)[1].strip() for l in out.splitlines() if "public" in l.lower())
+        print(json.dumps({
+            "private_key": priv,
+            "public_key": pub,
+            "short_id": secrets.token_hex(8),
+            "client_uuid": str(uuid.uuid4()),
+        }))
+        PY
+      args:
+        executable: /bin/bash
+      register: relay_gen_raw
+      when: not (relay_existing.exists | bool)
+      no_log: true
+
+    - name: Set relay Reality and to-vps facts
+      ansible.builtin.set_fact:
+        relay_cover_info: "{{ (relay_cover_scan.stdout | from_json) if not (relay_existing.exists | bool) else {'primary': relay_existing.server_names[0], 'fallbacks': []} }}"
+        relay_creds: "{{ relay_existing if (relay_existing.exists | bool) else (relay_gen_raw.stdout | from_json) }}"
+      no_log: true
+
+    - name: Export relay variables for xray_relay and watchdog
+      ansible.builtin.set_fact:
+        xray_relay_dest: "{{ relay_existing.dest if (relay_existing.exists | bool) else (relay_cover_info.primary ~ ':443') }}"
+        xray_relay_server_names: "{{ relay_existing.server_names if (relay_existing.exists | bool) else [relay_cover_info.primary] }}"
+        xray_relay_private_key: "{{ relay_creds.private_key }}"
+        xray_relay_short_ids:
+          - "{{ relay_creds.short_id }}"
+        xray_relay_client_uuid: "{{ relay_creds.client_uuid }}"
+        relay_public_key_fact: "{{ relay_creds.public_key }}"
+        relay_short_id_fact: "{{ relay_creds.short_id }}"
+        relay_client_uuid_fact: "{{ relay_creds.client_uuid }}"
+        relay_primary_sni_fact: "{{ relay_existing.server_names[0] if (relay_existing.exists | bool) else relay_cover_info.primary }}"
+        xray_to_vps_address: "{{ hostvars['eu_egress']['ansible_host'] }}"
+        xray_to_vps_port: 443
+        xray_to_vps_uuid: "{{ hostvars['eu_egress']['egress_transit_uuid_fact'] }}"
+        xray_to_vps_public_key: "{{ hostvars['eu_egress']['egress_public_key_fact'] }}"
+        xray_to_vps_short_id: "{{ hostvars['eu_egress']['egress_short_id_fact'] }}"
+        xray_to_vps_server_name: "{{ hostvars['eu_egress']['egress_primary_sni_fact'] }}"
+        xray_cover_watchdog_fallback_covers: "{{ relay_cover_info.fallbacks | default([]) }}"
+      no_log: true
+
+    - name: Print selected relay cover domain
+      ansible.builtin.debug:
+        msg: "RU relay cover: {{ relay_primary_sni_fact }} (fallbacks: {{ xray_cover_watchdog_fallback_covers }})"
+
+  roles:
+    - role: xray_relay
+    - role: xray_cover_watchdog
+      vars:
+        xray_cover_watchdog_role: "relay"
+        xray_cover_watchdog_telegram_enabled: false
+        xray_cover_watchdog_telegram_via_to_vps: true
+        xray_cover_watchdog_caddy_render_cmd: []
+
+  post_tasks:
+    - name: Run end-to-end tunnel and RU geo-split verification
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import json, os, socket, subprocess, sys, tempfile, time
+
+        relay_ip = os.environ["VERIFY_RELAY_IP"]
+        egress_ip = os.environ["VERIFY_EGRESS_IP"]
+        client_cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [
+                {"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": False}}
+            ],
+            "outbounds": [
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {
+                                "address": "127.0.0.1",
+                                "port": 443,
+                                "users": [
+                                    {
+                                        "id": os.environ["VERIFY_UUID"],
+                                        "encryption": "none",
+                                        "flow": "xtls-rprx-vision",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": os.environ["VERIFY_SNI"],
+                            "fingerprint": "chrome",
+                            "publicKey": os.environ["VERIFY_PBK"],
+                            "shortId": os.environ["VERIFY_SID"],
+                            "spiderX": "",
+                        },
+                    },
+                }
+            ],
+        }
+
+        fd, tmp = tempfile.mkstemp(prefix="xray-verify-", suffix=".json")
+        proc = None
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(client_cfg, f)
+            proc = subprocess.Popen(
+                ["/usr/local/bin/xray", "run", "-c", tmp],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(40):
+                try:
+                    with socket.create_connection(("127.0.0.1", 10808), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+
+            # 1. Foreign egress check (must exit via EU egress IP)
+            foreign_ip = subprocess.check_output(
+                ["curl", "-fsS", "-m", "20", "--socks5-hostname", "127.0.0.1:10808", "https://api.ipify.org"],
+                text=True,
+            ).strip()
+
+            # 2. By-IP RU geo-split & sniffing check (2ip.ru should exit directly via RU relay IP)
+            ru_ip = ""
+            try:
+                ru_ip = subprocess.check_output(
+                    ["curl", "-fsS", "-m", "15", "--socks5", "127.0.0.1:10808", "https://2ip.ru"],
+                    text=True,
+                ).strip()
+            except Exception as exc:
+                ru_ip = f"warn: {exc}"
+
+            print(json.dumps({
+                "foreign_exit_ip": foreign_ip,
+                "expected_egress_ip": egress_ip,
+                "egress_ok": (foreign_ip == egress_ip),
+                "ru_direct_ip": ru_ip,
+                "expected_relay_ip": relay_ip,
+                "ru_split_ok": (ru_ip == relay_ip),
+            }))
+        finally:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        PY
+      args:
+        executable: /bin/bash
+      environment:
+        VERIFY_RELAY_IP: "{{ ansible_host }}"
+        VERIFY_EGRESS_IP: "{{ hostvars['eu_egress']['ansible_host'] }}"
+        VERIFY_UUID: "{{ relay_client_uuid_fact }}"
+        VERIFY_SNI: "{{ relay_primary_sni_fact }}"
+        VERIFY_PBK: "{{ relay_public_key_fact }}"
+        VERIFY_SID: "{{ relay_short_id_fact }}"
+      register: verify_raw
+      changed_when: false
+      no_log: true
+
+    - name: Parse end-to-end verification result
+      ansible.builtin.set_fact:
+        verify_result: "{{ verify_raw.stdout | from_json }}"
+
+    - name: Print end-to-end verification result
+      ansible.builtin.debug:
+        msg: >-
+          Foreign exit IP: {{ verify_result.foreign_exit_ip }} (expected {{ verify_result.expected_egress_ip }}, ok={{ verify_result.egress_ok }});
+          RU by-IP geo-split (2ip.ru): {{ verify_result.ru_direct_ip }} (expected {{ verify_result.expected_relay_ip }}, ok={{ verify_result.ru_split_ok }})
+
+    - name: Assert foreign traffic exits through EU egress server
+      ansible.builtin.assert:
+        that:
+          - verify_result.egress_ok | bool
+        fail_msg: >-
+          End-to-end tunnel verification failed: api.ipify.org returned '{{ verify_result.foreign_exit_ip }}'
+          instead of EU egress IP '{{ verify_result.expected_egress_ip }}'.
+
+    - name: Render client VLESS link, QR code, and Clash profile into local output/
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/render_client.py"
+          - "{{ playbook_dir }}/../templates/clash-profile.yaml"
+          - "{{ playbook_dir }}/../output"
+        stdin: "{{ render_payload | to_json }}"
+      vars:
+        render_payload:
+          relay_ip: "{{ ansible_host }}"
+          egress_ip: "{{ hostvars['eu_egress']['ansible_host'] }}"
+          relay_uuid: "{{ relay_client_uuid_fact }}"
+          relay_public_key: "{{ relay_public_key_fact }}"
+          relay_short_id: "{{ relay_short_id_fact }}"
+          relay_sni: "{{ relay_primary_sni_fact }}"
+          egress_sni: "{{ hostvars['eu_egress']['egress_primary_sni_fact'] }}"
+          ssh_port: "{{ ssh_port }}"
+          admin_user: "{{ admin_user }}"
+      delegate_to: localhost
+      become: false
+      no_log: true
+      changed_when: true

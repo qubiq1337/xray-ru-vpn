@@ -1,0 +1,58 @@
+{% set clients = [{'id': xray_egress_transit_uuid, 'email': xray_egress_transit_email, 'flow': ''}] %}
+{% for c in xray_egress_direct_clients %}
+{%   set _ = clients.append({'id': c.id, 'email': c.email | default('direct-phone'), 'flow': c.flow | default('xtls-rprx-vision')}) %}
+{% endfor %}
+{% set log_cfg = {'loglevel': 'warning'} %}
+{% if not (xray_debug_access_log | bool) %}
+{%   set _ = log_cfg.update({'access': 'none'}) %}
+{% endif %}
+{% set cfg = {
+  'log': log_cfg,
+  'inbounds': [
+    {
+      'tag': 'vless-in',
+      'port': xray_egress_listen_port | int,
+      'protocol': 'vless',
+      'settings': {
+        'clients': clients,
+        'decryption': 'none'
+      },
+      'streamSettings': {
+        'network': 'tcp',
+        'security': 'reality',
+        'realitySettings': {
+          'show': false,
+          'dest': xray_egress_dest,
+          'xver': 0,
+          'serverNames': xray_egress_server_names,
+          'privateKey': xray_egress_private_key,
+          'shortIds': xray_egress_short_ids
+        }
+      }
+    }
+  ],
+  'outbounds': [
+    {
+      'tag': 'direct',
+      'protocol': 'freedom',
+      'settings': {
+        'domainStrategy': 'UseIPv4'
+      }
+    },
+    {
+      'tag': 'block',
+      'protocol': 'blackhole'
+    }
+  ],
+  'routing': {
+    'domainStrategy': 'AsIs',
+    'rules': [
+      {
+        'type': 'field',
+        'ip': ['geoip:private'],
+        'outboundTag': 'block'
+      }
+    ]
+  }
+} %}
+{{ cfg | to_nice_json(indent=2) }}

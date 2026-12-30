@@ -1,0 +1,11 @@
+---
+# Phase 1: Base Debian 12/13 hardening over initial provider SSH credentials.
+# Sets up admin_user + SSH key, moves sshd to port 55, disables root/password SSH,
+# configures UFW (with rollback timer), fail2ban, BBR + fq, journald cap, and RU DNS on relay.
+
+- name: Base Debian 12/13 hardening and tuning
+  hosts: all
+  gather_facts: true
+
+  roles:
+    - role: base
